@@ -20,12 +20,17 @@
     "db:migrate-hardening": "node scripts/migrate-hardening.mjs",
     "check:production": "node scripts/check-production.mjs",
     "test:database": "node scripts/test-database-lifecycle.mjs",
-    "test:browser": "node tests/browser/run.cjs"
+    "test:browser": "node tests/browser/run.cjs",
+    "db:migrate-product-sync": "node scripts/migrate-product-sync.mjs",
+    "product-sync:worker": "node scripts/product-sync-worker.mjs",
+    "product-sync:repair-images": "node scripts/repair-supplier-images.mjs"
   },
   "dependencies": {
     "@reduxjs/toolkit": "^2.12.0",
     "@tanstack/react-query": "^5.102.4",
+    "axios": "^1.22.0",
     "bcryptjs": "^3.0.3",
+    "cheerio": "^1.2.0",
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.45.2",
     "eslint-plugin-react-hooks": "^7.1.1",
@@ -42,9 +47,11 @@
     "recharts": "^3.10.1",
     "redux-persist": "^6.0.0",
     "resend": "^4.0.0",
+    "sharp": "^0.35.6",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@playwright/test": "^1.65.1",
     "@tailwindcss/postcss": "^4",
     "babel-plugin-react-compiler": "^1.0.0",

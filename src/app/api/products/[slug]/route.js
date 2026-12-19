@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { products, categories, brands, productAddons, addons } from '@/lib/db/schema';
 import { eq, or, and } from 'drizzle-orm';
+import { publicProductSpecifications } from '@/lib/public-product-specs';
 
 import { resolveAddonPricing } from '@/lib/addon-utils';
 
@@ -82,6 +83,7 @@ export async function GET(request, { params }) {
     return NextResponse.json({
       product: {
         ...product,
+        specifications: publicProductSpecifications(product.specifications),
         brand: product.brand || product.brandName || null,
         isOutOfStock: isUnavailable,
         addons: resolvedAddons || [],
