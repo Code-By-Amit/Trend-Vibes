@@ -12,6 +12,8 @@ import { catalogTaxonomy, planProductTaxonomy, writeProductTaxonomy } from './ta
 
 const LEASE_SECONDS = 70;
 const SLICE_MS = 43_000;
+// Keep the retry delay within the 60-second route budget, including the next handoff.
+const SUPPLIER_RETRY_SECONDS = [2, 4, 8, 8, 8];
 const DEFAULT_STOCK = 10;
 const staging = (value) => JSON.stringify(value);
 
@@ -21,11 +23,12 @@ function addCounts(current, added) {
   return counters;
 }
 
-async function claim(localWorker) {
+async function claim(localWorker, jobId) {
   const [job] = await rows(db, sql`
     UPDATE product_sync_jobs SET lease = ${randomUUID()}, lease_until = now() + make_interval(secs => ${LEASE_SECONDS}),
       status = 'running', started_at = coalesce(started_at, now())
     WHERE status IN ('pending','running') AND (lease_until IS NULL OR lease_until <= now())
+      ${jobId ? sql`AND id = ${jobId}` : sql``}
       AND CASE WHEN cursor->>'localOnly' = 'true' THEN ${localWorker}
         AND coalesce((cursor->>'localRunAfter')::timestamptz, '-infinity'::timestamptz) <= now()
       ELSE run_after <= now() END
@@ -161,22 +164,40 @@ async function stageExistingImports(job, config) {
   });
 }
 
-async function readCatalogPage(read, url) {
+function supplierRetry(job, url, error) {
+  // Only retry transient supplier reads. Storage and database errors still fail closed.
+  if (!(error instanceof SyncError) || error.status !== 503 || error.retryAfter) return error;
+  const previous = job.cursor.supplierRetry;
+  const attempt = previous?.url === url ? previous.attempt + 1 : 1;
+  const seconds = SUPPLIER_RETRY_SECONDS[attempt - 1];
+  if (!seconds) return error;
+  const retry = new SyncError(
+    `${error.message} Automatic retry ${attempt} of ${SUPPLIER_RETRY_SECONDS.length} in ${seconds} seconds.`,
+    503, seconds,
+  );
+  retry.supplierRetry = { url, attempt };
+  return retry;
+}
+
+async function readCatalogPage(read, url, job) {
   try {
     return parseCatalogPage(await read(url, 'catalog'), url);
   } catch (error) {
     if (!(error instanceof SyncError) || error.retryAfter) throw error;
-    throw new SyncError(`${error.message} Catalog page: ${url}`, error.status);
+    const failure = new SyncError(`${error.message} Catalog page: ${url}`, error.status);
+    throw supplierRetry(job, url, failure);
   }
 }
 
 async function discoverCatalog(job, config, read, deadline) {
   const catalog = job.cursor.catalog;
+  const cursor = { ...job.cursor };
+  delete cursor.supplierRetry;
   await patchJob(db, job, { phase: 'scanning_catalog' });
   if (!catalog.brands) {
-    const shop = await readCatalogPage(read, CATALOG_ARCHIVES.at(-1));
-    return boundedWrite(job, config, estimateBytes(shop.brands), async (tx, latest) => ({
-      cursor: { ...latest.cursor, catalog: { ...catalog, brands: shop.brands } },
+    const shop = await readCatalogPage(read, CATALOG_ARCHIVES.at(-1), job);
+    return boundedWrite(job, config, estimateBytes(shop.brands), async () => ({
+      cursor: { ...cursor, catalog: { ...catalog, brands: shop.brands } },
     }));
   }
   const brands = new Map(catalog.brands);
@@ -187,7 +208,7 @@ async function discoverCatalog(job, config, read, deadline) {
   let failure;
   while (address && pages < 6 && Date.now() + 6500 < deadline) {
     try {
-      const page = await readCatalogPage(read, address);
+      const page = await readCatalogPage(read, address, job);
       for (const url of page.urls) urls.add(url);
       for (const [slug, brand] of page.brands) brands.set(slug, brand);
       pages += 1;
@@ -206,7 +227,7 @@ async function discoverCatalog(job, config, read, deadline) {
     const added = await queueCatalogProducts(tx, job.id, [...urls]);
     return {
       phase: 'scanning_catalog', counters: addCounts(latest.counters, { discovered: added.length, catalogPages: pages }),
-      cursor: { ...latest.cursor, catalog: next, done: !address },
+      cursor: { ...cursor, catalog: next, done: !address },
     };
   });
   if (failure && saved) throw failure;
@@ -459,6 +480,7 @@ async function writeProducts(tx, prepared) {
 async function saveBatch(job, config, prepared, verifiedBrands) {
   return boundedWrite(job, config, estimateBytes(prepared), async (tx, latest) => {
     const cursor = { ...latest.cursor };
+    if (prepared.some(({ entry }) => entry.url === cursor.supplierRetry?.url)) delete cursor.supplierRetry;
     if (cursor.fullCatalog && verifiedBrands.length) cursor.catalog = {
       ...cursor.catalog, verifiedBrands: [...(cursor.catalog?.verifiedBrands || []), ...verifiedBrands],
     };
@@ -537,7 +559,7 @@ async function processEntries(job, config, entries, read, deadline) {
     try {
       const current = await preloaded.get(entry.id);
       preloaded.delete(entry.id);
-      if (current.error) throw current.error;
+      if (current.error) throw supplierRetry(job, entry.url, current.error);
       let item = await prepare(entry, job, config, current, catalog, prepared);
       if (item.draft && (job.dry_run || !config.direct)) {
         if (!imagePhase) {
@@ -588,11 +610,13 @@ async function release(job, error) {
     } else {
       const delay = error?.retryAfter > 1 ? error.retryAfter : 0;
       const next = sql`now() + make_interval(secs => ${delay})`;
+      const cursor = error?.supplierRetry
+        ? sql`jsonb_set(cursor, '{supplierRetry}', ${staging(error.supplierRetry)}::jsonb)` : sql`cursor`;
       // Keep local jobs outside older hosted workers' run-after window during rollout.
       await tx.execute(sql`
         UPDATE product_sync_jobs SET lease = NULL, lease_until = NULL,
           phase = ${delay ? 'backoff' : 'queued'}, reason = ${delay ? error.message : null},
-          cursor = ${current.cursor.localOnly ? sql`jsonb_set(cursor, '{localRunAfter}', to_jsonb(${next}))` : sql`cursor`},
+          cursor = ${current.cursor.localOnly ? sql`jsonb_set(${cursor}, '{localRunAfter}', to_jsonb(${next}))` : cursor},
           run_after = ${current.cursor.localOnly ? sql`run_after` : next} WHERE id = ${job.id}
       `);
     }
@@ -602,7 +626,7 @@ async function release(job, error) {
 export async function runProductSync(deps = {}) {
   const settings = deps.config || syncConfig();
   await ensureSchema();
-  let job = await claim(deps.localWorker === true);
+  let job = await claim(deps.localWorker === true, deps.jobId);
   if (!job) {
     await pruneHistory(settings);
     return { state: 'idle' };
@@ -653,6 +677,8 @@ export async function runProductSync(deps = {}) {
   } catch (error) {
     await release(claimed, error);
     if (!(error instanceof SyncError)) console.error('Product synchronization worker failed', error.cause?.code || error.code || error.name);
-    return { state: error.retryAfter === 1 ? 'checkpointed' : error.retryAfter ? 'backoff' : 'interrupted' };
+    if (error.retryAfter === 1) return { state: 'checkpointed' };
+    if (error.retryAfter) return { state: 'backoff', retryAfter: error.retryAfter };
+    return { state: 'interrupted' };
   }
 }

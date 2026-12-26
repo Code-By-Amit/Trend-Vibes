@@ -12,7 +12,10 @@ let stopping = false;
 process.on('SIGINT', () => { stopping = true; });
 process.on('SIGTERM', () => { stopping = true; });
 try {
-  let jobId;
+  let jobId = args.find((arg) => arg.startsWith('--job='))?.slice('--job='.length);
+  if (jobId !== undefined && (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId) || args.includes('--start'))) {
+    throw new SyncError('Use --job=UUID to continue one existing job without --start.');
+  }
   if (args.includes('--start')) {
     const email = args.find((arg) => arg.startsWith('--admin='))?.slice('--admin='.length);
     if (!email) throw new SyncError('Pass --admin=EMAIL for a TrendVibes admin account.');
@@ -25,9 +28,10 @@ try {
   }
   let lastProgress;
   do {
-    const { state } = await runProductSync({ localWorker: true });
+    const { state } = await runProductSync({ localWorker: true, jobId });
     const [job] = await rows(db, sql`
-      SELECT status, phase, reason, counters FROM product_sync_jobs
+      SELECT status, phase, reason, counters, CASE WHEN cursor->>'localOnly' = 'true'
+        THEN (cursor->>'localRunAfter')::timestamptz ELSE run_after END AS run_after FROM product_sync_jobs
       WHERE ${jobId ? sql`id = ${jobId}` : sql`status IN ('pending','running')`} LIMIT 1
     `);
     const progress = job ? JSON.stringify({ status: job.status, phase: job.phase, ...job.counters,
@@ -35,7 +39,9 @@ try {
     if (progress !== lastProgress) console.log(progress);
     lastProgress = progress;
     if (args.includes('--once') || (jobId && !['pending', 'running'].includes(job?.status))) break;
-    await wait(state === 'idle' ? 10_000 : 1500);
+    const nextRun = job?.run_after;
+    const pause = nextRun ? Math.max(0, new Date(nextRun).getTime() - Date.now()) : 0;
+    await wait(state === 'idle' ? 10_000 : Math.max(1500, Math.min(pause, 10_000)));
   } while (!stopping);
 } catch (error) {
   const message = error instanceof SyncError ? error.message : error.cause?.code || error.code || error.name;

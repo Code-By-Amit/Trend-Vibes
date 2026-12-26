@@ -20,7 +20,7 @@ const phaseLabels = {
   scanning_catalog: 'Scanning supplier category and shop pages', publishing_drafts: 'Publishing existing supplier drafts',
   checking_products: 'Checking existing products', processing_images: 'Processing product images',
   importing: 'Preparing product imports', updating: 'Saving synchronization results', checking_storage: 'Checking database storage',
-  finalizing: 'Finalizing synchronization', backoff: 'Waiting for the supplier to allow requests',
+  finalizing: 'Finalizing synchronization', backoff: 'Waiting to retry the supplier request',
 };
 const productMetrics = [
   ['discovered', 'Discovered'], ['processed', 'Processed'], ['imported', 'Imported'],

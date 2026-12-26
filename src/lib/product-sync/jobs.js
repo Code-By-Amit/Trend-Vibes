@@ -42,7 +42,7 @@ export async function startJob(user, action, input, config = syncConfig()) {
       const [job] = await rows(tx, sql`
         UPDATE product_sync_jobs SET status = 'pending', phase = 'queued', finished_at = NULL,
         reason = NULL, stop_requested = false, lease = NULL, lease_until = NULL,
-        cursor = cursor - 'localRunAfter',
+        cursor = cursor - 'localRunAfter' - 'supplierRetry',
         run_after = ${previous.cursor.localOnly ? sql`${LOCAL_WORKER_RUN_AFTER}::timestamptz` : sql`now()`},
         storage_after = ${storage.bytes} WHERE id = ${previous.id} RETURNING id, status
       `);

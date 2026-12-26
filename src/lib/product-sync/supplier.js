@@ -117,10 +117,11 @@ export function supplierReader(requestDelay, deadline = Infinity) {
     for (let attempt = 0; attempt < 2; attempt++) {
       await waitForRequest();
       try {
+        const timeout = kind === 'catalog' ? 10_000 : 6500;
         const response = await axios.get(url, {
           httpsAgent, proxy: false, maxRedirects: 0,
-          timeout: Math.min(6500, deadline - Date.now()),
-          signal: AbortSignal.timeout(Math.floor(Math.min(7000, deadline - Date.now()))),
+          timeout: Math.min(timeout, deadline - Date.now()),
+          signal: AbortSignal.timeout(Math.floor(Math.min(timeout + 500, deadline - Date.now()))),
           maxContentLength: media ? 5_000_000 : 2_500_000,
           responseType: media ? 'arraybuffer' : 'text',
           headers: { 'User-Agent': 'TrendVibes-CatalogSync/1.0', Accept: media ? 'image/*' : '*/*',

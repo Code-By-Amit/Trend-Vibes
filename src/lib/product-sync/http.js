@@ -1,4 +1,5 @@
 import { after } from 'next/server';
+import { setTimeout as wait } from 'node:timers/promises';
 import { ApiResponse } from '@/lib/route-handler';
 import { SyncError, syncContinuationUrl } from './config.js';
 import { runProductSync } from './runner.js';
@@ -19,14 +20,17 @@ export function withSyncErrors(handler) {
 export function queueWorker() {
   after(async () => {
     try {
-      const { state } = await runProductSync({ localWorker: canRunLocalWorker });
-      if (state !== 'checkpointed' || process.env.VERCEL_ENV !== 'production' ||
+      const { state, retryAfter } = await runProductSync({ localWorker: canRunLocalWorker });
+      const shortRetry = state === 'backoff' && retryAfter > 1 && retryAfter <= 8;
+      if ((state !== 'checkpointed' && !shortRetry) || process.env.VERCEL_ENV !== 'production' ||
         process.env.PRODUCT_SYNC_CHAIN_WORKERS === 'false' || !process.env.CRON_SECRET) return;
       const endpoint = syncContinuationUrl(process.env.NEXT_PUBLIC_APP_URL);
       if (!endpoint) {
         console.warn('Product sync continuation needs a valid HTTPS app URL.');
         return;
       }
+      // The database enforces run_after even if the admin page also requests a continuation.
+      if (shortRetry) await wait(retryAfter * 1000 + 250);
       const response = await fetch(endpoint, {
         method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(4500),
         headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },

@@ -98,9 +98,20 @@ before(async () => {
 });
 after(() => pg.close());
 
+// Advance only the isolated fixture's retry clock, keeping the real checkpoint and lease logic.
+async function makeRetryDue(id) {
+  await pg.query(`UPDATE product_sync_jobs SET
+    run_after = CASE WHEN cursor->>'localOnly' = 'true' THEN run_after ELSE now() END,
+    cursor = cursor - 'localRunAfter' WHERE id = $1`, [id]);
+}
+
 async function run(action, input, read, options = config) {
   const job = await startJob(admin, action, input, options);
-  await runProductSync({ config: options, read });
+  let result = await runProductSync({ config: options, read });
+  for (let attempt = 0; result.state === 'backoff' && attempt < 5; attempt++) {
+    await makeRetryDue(job.id);
+    result = await runProductSync({ config: options, read });
+  }
   return report(job.id, 1);
 }
 
@@ -497,6 +508,54 @@ test('resolves a corroborated supplier brand tag once and ignores generic classi
   assert.deepEqual(calls, [['https://timeskeepers.in/product-tag/marc-jacobs/', 'brand']]);
 });
 
+test('a transient product timeout preserves completed writes and only retries the pending item', async () => {
+  const first = 'retry-checkpoint-first';
+  const second = 'retry-checkpoint-second';
+  const readFixture = catalog({ [first]: product(first, 8821), [second]: product(second, 8822) });
+  let attempts = 0;
+  const read = async (address, kind) => {
+    if (address === url(second) && ++attempts === 1) throw new SyncError('Supplier request timed out or failed.', 503);
+    return readFixture(address, kind);
+  };
+  const job = await startJob(admin, 'start', start, config);
+  assert.equal((await runProductSync({ config, read, jobId: admin.id })).state, 'idle');
+  const result = await runProductSync({ config, read, jobId: job.id });
+  assert.deepEqual(result, { state: 'backoff', retryAfter: 2 });
+  const saved = (await report(job.id, 1)).job;
+  assert.equal(saved.status, 'running');
+  assert.equal(saved.counts.processed, 1);
+  assert.equal(saved.counts.imported, 1);
+  assert.equal(saved.leaseUntil, null);
+  assert.equal((await runProductSync({ config, read })).state, 'idle');
+  await makeRetryDue(job.id);
+  await Promise.all([runProductSync({ config, read }), runProductSync({ config, read, jobId: job.id })]);
+  const complete = (await report(job.id, 1)).job;
+  assert.equal(complete.status, 'completed');
+  assert.equal(complete.counts.imported, 2);
+  assert.equal(complete.counts.processed, 2);
+  assert.equal(attempts, 2);
+  const { rows } = await pg.query('SELECT product_link FROM products WHERE product_link IN ($1, $2)', [url(first), url(second)]);
+  assert.equal(rows.length, 2);
+  assert.equal(new Set(rows.map(({ product_link }) => product_link)).size, 2);
+});
+
+test('catalog retries persist across worker restarts, stop at the limit and reset on manual resume', async () => {
+  const job = await startJob(admin, 'start', { ...start, fullCatalog: true }, config);
+  const read = async () => { throw new SyncError('Supplier request timed out or failed.', 503); };
+  for (const seconds of [2, 4, 8, 8, 8]) {
+    assert.deepEqual(await runProductSync({ config, read }), { state: 'backoff', retryAfter: seconds });
+    const saved = (await report(job.id, 1)).job;
+    assert.equal(saved.phase, 'backoff');
+    assert.match(saved.reason, /Catalog page:.*Automatic retry/);
+    await makeRetryDue(job.id);
+  }
+  assert.equal((await runProductSync({ config, read })).state, 'interrupted');
+  assert.equal((await report(job.id, 1)).job.status, 'interrupted');
+  await startJob(admin, 'resume', { jobId: job.id }, config);
+  assert.deepEqual(await runProductSync({ config, read }), { state: 'backoff', retryAfter: 2 });
+  await stopJob(job.id);
+});
+
 test('full local catalog resumes pagination, repairs linked imports, and publishes with safe homepage defaults', async () => {
   const old = 'full-catalog-existing';
   const active = 'full-catalog-previously-published';
@@ -550,11 +609,16 @@ test('full local catalog resumes pagination, repairs linked imports, and publish
   assert.equal((await runProductSync({ config, read })).state, 'idle');
   const [legacy] = (await pg.query('SELECT run_after > now() AS waiting, lease FROM product_sync_jobs WHERE id=$1', [job.id])).rows;
   assert.deepEqual(legacy, { waiting: true, lease: null });
-  await runProductSync({ config, read, localWorker: true });
-  assert.equal((await report(job.id, 1)).job.status, 'interrupted');
-  assert.equal((await report(job.id, 1)).job.counts.catalogPages, 1);
+  const retry = await runProductSync({ config, read, localWorker: true });
+  assert.deepEqual(retry, { state: 'backoff', retryAfter: 2 });
+  const checkpoint = (await report(job.id, 1)).job;
+  assert.equal(checkpoint.status, 'running');
+  assert.equal(checkpoint.counts.catalogPages, 1);
+  assert.equal(checkpoint.phase, 'backoff');
+  assert.ok(new Date(checkpoint.runAfter) > new Date());
+  assert.equal((await runProductSync({ config, read, localWorker: true })).state, 'idle');
   unavailable = false;
-  await startJob(admin, 'resume', { jobId: job.id }, config);
+  await makeRetryDue(job.id);
   await runProductSync({ config, read, localWorker: true });
   const result = (await report(job.id, 1)).job;
   assert.equal(result.counts.catalogPages, 6);
